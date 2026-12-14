@@ -1,0 +1,157 @@
+name: Desloppify CI Grading Gate
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "submission/**"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      target_path:
+        description: "المسار المستهدف للفحص (Target path to scan)"
+        required: false
+        default: "."
+        type: string
+      min_objective_score:
+        description: "الحد الأدنى لدرجة الفحص الآلي (Minimum Objective Score 0-100)"
+        required: false
+        default: "80"
+        type: string
+      max_security_issues:
+        description: "الحد الأقصى للثغرات الأمنية المسموح بها (Max Security Issues)"
+        required: false
+        default: "0"
+        type: string
+      fail_on_gate:
+        description: "إيقاف البناء عند عدم اجتياز البوابة (Fail workflow if gate fails)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: desloppify-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # يمكن للمدرس تعديل هذه القيم مباشرة من Settings > Variables > Actions في المستودع
+  TARGET_PATH: ${{ inputs.target_path || vars.DESLOPPIFY_TARGET_PATH || '.' }}
+  MIN_OBJECTIVE_SCORE: ${{ inputs.min_objective_score || vars.DESLOPPIFY_MIN_OBJECTIVE_SCORE || '80' }}
+  MAX_SECURITY_ISSUES: ${{ inputs.max_security_issues || vars.DESLOPPIFY_MAX_SECURITY_ISSUES || '0' }}
+  FAIL_ON_GATE: ${{ inputs.fail_on_gate != '' && inputs.fail_on_gate || vars.DESLOPPIFY_FAIL_ON_GATE || 'true' }}
+
+jobs:
+  grading-gate:
+    name: فحص جودة المشروع (Desloppify Gate)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. جلب كود الطالب (Checkout repository)
+        uses: actions/checkout@v4
+
+      - name: 2. إعداد بيئة بايثون (Set up Python)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: 3. تثبيت Desloppify وأدوات الفحص الأمني
+        run: |
+          python -m pip install --upgrade pip
+          pip install "desloppify[full]" bandit
+
+      - name: 4. تشغيل فحص الجودة الآلي (desloppify scan --profile ci)
+        id: scan
+        run: |
+          mkdir -p .desloppify-ci-report
+          python -m desloppify scan \
+            --profile ci \
+            --path "$TARGET_PATH" \
+            --state .desloppify-ci-report/state.json \
+            --badge-path .desloppify-ci-report/scorecard.png
+
+          python -m desloppify status \
+            --state .desloppify-ci-report/state.json \
+            --json > .desloppify-ci-report/status.json
+
+          python -m desloppify show "*" \
+            --status open \
+            --state .desloppify-ci-report/state.json \
+            --no-budget \
+            --output .desloppify-ci-report/findings.json || true
+
+      - name: 5. تقييم التسليم وتوليد التغذية الراجعة الفورية
+        id: evaluate
+        run: |
+          python .github/scripts/evaluate_submission.py \
+            --status .desloppify-ci-report/status.json \
+            --findings .desloppify-ci-report/findings.json \
+            --output-md .desloppify-ci-report/feedback.md \
+            --min-score "$MIN_OBJECTIVE_SCORE" \
+            --max-security "$MAX_SECURITY_ISSUES" \
+            --target-path "$TARGET_PATH"
+
+          cat .desloppify-ci-report/feedback.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 6. نشر التغذية الراجعة كتعليق تلقائي على طلب السحب (PR Comment)
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- desloppify-ci-grading-gate -->";
+            const report = fs.readFileSync(".desloppify-ci-report/feedback.md", "utf8");
+            const body = `${marker}\n${report}`;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find(
+              (c) => c.user.type === "Bot" && c.body && c.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: 7. حفظ بطاقة الأداء والتقارير التفصيلية (Upload Artifacts)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desloppify-grading-report
+          path: |
+            .desloppify-ci-report/feedback.md
+            .desloppify-ci-report/status.json
+            .desloppify-ci-report/findings.json
+            .desloppify-ci-report/scorecard.png
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: 8. قرار بوابة التقييم (Enforce Grading Gate)
+        if: steps.evaluate.outputs.gate_passed == 'false' && env.FAIL_ON_GATE == 'true'
+        run: |
+          echo "::error title=Desloppify Grading Gate Failed::المشروع لم يجتز معايير بوابة التقييم الآلي بعد. راجع تقرير التغذية الراجعة في Summary أو تعليق الـ PR لإصلاح الملاحظات وإعادة التسليم."
+          exit 1
